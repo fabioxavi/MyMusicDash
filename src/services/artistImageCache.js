@@ -2,11 +2,11 @@ const db = require("../db");
 const { fetchArtistImage } = require("./deezerArtistImage"); 
 
 async function ensureArtistImage(artist) {
-  const cached = db.prepare(`
+  const cached = await db.queryOne(`
     SELECT artist_image
     FROM artists
-    WHERE artist = ?
-  `).get(artist);
+    WHERE artist = $1
+  `, [artist]);
 
   if (cached?.artist_image) {
     return cached.artist_image;
@@ -18,10 +18,11 @@ async function ensureArtistImage(artist) {
     return null;
   }
 
-  db.prepare(`
-    INSERT OR REPLACE INTO artists (artist, artist_image)
-    VALUES (?, ?)
-  `).run(artist, image);
+  await db.query(`
+    INSERT INTO artists (artist, artist_image)
+    VALUES ($1, $2)
+    ON CONFLICT (artist) DO UPDATE SET artist_image = $2
+  `, [artist, image]);
 
   return image;
 }

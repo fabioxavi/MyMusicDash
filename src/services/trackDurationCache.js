@@ -4,13 +4,13 @@ const { getTrackDuration } = require("./lastfm-track");
 const FALLBACK_SECONDS = 180;
 
 async function ensureTrackDuration(artist, track) {
-  const row = db.prepare(`
+  const row = await db.queryOne(`
     SELECT track_duration
     FROM scrobbles
-    WHERE artist = ? AND track = ?
+    WHERE artist = $1 AND track = $2
       AND track_duration IS NOT NULL
     LIMIT 1
-  `).get(artist, track);
+  `, [artist, track]);
 
   if (row?.track_duration) {
     return row.track_duration;
@@ -20,17 +20,11 @@ async function ensureTrackDuration(artist, track) {
 
   const finalDuration = duration || FALLBACK_SECONDS;
 
-  db.prepare(`
+  await db.execute(`
     UPDATE scrobbles
-    SET track_duration = ?
-    WHERE artist = ? AND track = ?
-  `).run(finalDuration, artist, track);
-
-  /*console.log(
-    duration
-      ? `Cached duration: ${artist} - ${track} (${finalDuration}s)`
-      : `Fallback duration used: ${artist} - ${track}`
-  );*/
+    SET track_duration = $1
+    WHERE artist = $2 AND track = $3
+  `, [finalDuration, artist, track]);
 
   return finalDuration;
 }

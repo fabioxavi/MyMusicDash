@@ -4,48 +4,51 @@ const { Readable } = require("stream");
 
 // Import scrobble from CSV File
 // we receive a buffer and a response object, so we can read the csv file buffer
-function importScrobbleCSV(buffer, res) {
+async function importScrobbleCSV(buffer, res) {
   try {
     const stream = Readable.from(buffer.toString());
+    const rows = [];
 
-    // INSERT OR IGNORE, a quick solution for duplicated entries...
-    const insertStmt = db.prepare(`
-      INSERT OR IGNORE INTO scrobbles
-      (artist, track, album, album_image, played_at)
-      VALUES (?, ?, ?, ?, ?)
-    `);
+    await new Promise((resolve, reject) => {
+      stream
+        .pipe(fastCsv.parse({ headers: true, ignoreEmpty: true }))
+        .on("error", (err) => {
+          reject(err);
+        })
+        .on("data", (row) => {
+          rows.push(row);
+        })
+        .on("end", () => {
+          resolve();
+        });
+    });
 
-    const insertMany = db.transaction((rows) => {
+    // Insert rows using transaction
+    await db.transaction(async (client) => {
       for (const row of rows) {
-        insertStmt.run(
+        await client.query(`
+          INSERT INTO scrobbles (artist, track, album, album_image, played_at)
+          VALUES ($1, $2, $3, $4, $5)
+          ON CONFLICT (artist, track, played_at) DO NOTHING
+        `, [
           row.artist,
           row.track,
           row.album || null,
           row.album_image || null,
           Number(row.played_at)
-        );
+        ]);
       }
     });
 
-    const rows = [];
-
-    stream
-      .pipe(fastCsv.parse({ headers: true, ignoreEmpty: true }))
-      .on("error", (err) => {
-        console.error(err);
-        res.status(400).json({ error: "Invalid CSV" });
-      })
-      .on("data", (row) => {
-        rows.push(row);
-      })
-      .on("end", () => {
-        insertMany(rows);
-        res.json({ imported: rows.length });
-      });
+    res.json({ imported: rows.length });
 
   } catch (err) {
     console.error(err);
-    res.status(500).json({ error: "Internal server error" });
+    if (err.message === 'Invalid CSV') {
+      res.status(400).json({ error: "Invalid CSV" });
+    } else {
+      res.status(500).json({ error: "Internal server error" });
+    }
   }
 }
 

@@ -38,11 +38,8 @@ app.get("/api/top-artists", async (req, res) => {
   try {
     const filter = getActiveFilter(req.query);
 
-    // Filter  Debug
-    //console.log(`[Top Artists] Filter: "${filter.where}" | Params: ${filter.params}`);
-
     const query = `
-      SELECT artist, COUNT(*) plays
+      SELECT artist, COUNT(*) as plays
       FROM scrobbles
       ${filter.where ? `WHERE ${filter.where}` : ""}
       GROUP BY artist
@@ -50,7 +47,7 @@ app.get("/api/top-artists", async (req, res) => {
       LIMIT 10
     `;
 
-    const rows = db.prepare(query).all(...filter.params);
+    const rows = await db.queryAll(query, filter.params);
 
     for (const r of rows) {
       try {
@@ -69,125 +66,169 @@ app.get("/api/top-artists", async (req, res) => {
 });
 
 app.get("/api/top-tracks", async (req, res) => {
-  const filter = getActiveFilter(req.query);
-
-  const rows = db.prepare(`
-    SELECT
-      track, artist, album, album_image,
-      COUNT(*) plays
-    FROM scrobbles
-    WHERE album IS NOT NULL
-    ${filter.where ? `AND ${filter.where}` : ""}
-    GROUP BY track, artist, album
-    ORDER BY plays DESC
-    LIMIT 20
-  `).all(...(filter.params || []));
-
-  for (const row of rows) {
-    const duration = await ensureTrackDuration(row.artist, row.track);
-    row.total_seconds = duration * row.plays;
-
-    if (!row.album_image) {
-      row.album_image = await ensureAlbumCover(row.artist, row.album);
+  try {
+    const filter = getActiveFilter(req.query);
+    
+    // Build WHERE clause with proper parameter indexing
+    let whereClause = "album IS NOT NULL";
+    let params = [];
+    let paramIndex = 1;
+    
+    if (filter.where) {
+      // Renumber the filter params to start after our existing conditions
+      const renumberedWhere = filter.where.replace(/\$(\d+)/g, () => `$${paramIndex++}`);
+      whereClause += ` AND ${renumberedWhere}`;
+      params = filter.params;
     }
+
+    const rows = await db.queryAll(`
+      SELECT
+        track, artist, album, album_image,
+        COUNT(*) as plays
+      FROM scrobbles
+      WHERE ${whereClause}
+      GROUP BY track, artist, album, album_image
+      ORDER BY plays DESC
+      LIMIT 20
+    `, params);
+
+    for (const row of rows) {
+      const duration = await ensureTrackDuration(row.artist, row.track);
+      row.total_seconds = duration * parseInt(row.plays);
+
+      if (!row.album_image) {
+        row.album_image = await ensureAlbumCover(row.artist, row.album);
+      }
+    }
+
+    res.json(rows);
+  } catch (err) {
+    console.error("[ERROR Top Tracks]", err);
+    res.status(500).json({ error: "Internal error" });
   }
-
-  res.json(rows);
 });
 
-app.get("/api/plays-per-day", (req, res) => {
-  const filter = getActiveFilter(req.query);
+app.get("/api/plays-per-day", async (req, res) => {
+  try {
+    const filter = getActiveFilter(req.query);
 
-  const rows = db.prepare(`
-    SELECT
-      date(played_at, 'unixepoch') day,
-      COUNT(*) plays
-    FROM scrobbles
-    ${filter.where ? `WHERE ${filter.where}` : ""}
-    GROUP BY day
-    ORDER BY day
-  `).all(...(filter.params || []));
+    const rows = await db.queryAll(`
+      SELECT
+        TO_CHAR(TO_TIMESTAMP(played_at), 'YYYY-MM-DD') as day,
+        COUNT(*) as plays
+      FROM scrobbles
+      ${filter.where ? `WHERE ${filter.where}` : ""}
+      GROUP BY day
+      ORDER BY day
+    `, filter.params);
 
-  const result = fillMissingDates(rows, req.query.range, req.query.year, req.query.month);
-  res.json(result);
+    const result = fillMissingDates(rows, req.query.range, req.query.year, req.query.month);
+    res.json(result);
+  } catch (err) {
+    console.error("[ERROR Plays Per Day]", err);
+    res.status(500).json({ error: "Internal error" });
+  }
 });
 
-app.get("/api/summary", (req, res) => {
-  const filter = getActiveFilter(req.query);
+app.get("/api/summary", async (req, res) => {
+  try {
+    const filter = getActiveFilter(req.query);
 
-  const row = db.prepare(`
-    SELECT
-      COUNT(*) totalPlays,
-      COUNT(DISTINCT date(played_at, 'unixepoch')) days
-    FROM scrobbles
-    ${filter.where ? `WHERE ${filter.where}` : ""}
-  `).get(...(filter.params || []));
+    const row = await db.queryOne(`
+      SELECT
+        COUNT(*) as totalplays,
+        COUNT(DISTINCT TO_CHAR(TO_TIMESTAMP(played_at), 'YYYY-MM-DD')) as days
+      FROM scrobbles
+      ${filter.where ? `WHERE ${filter.where}` : ""}
+    `, filter.params);
 
-  const totalMinutes = Math.round((row.totalPlays * AVG_TRACK_SECONDS) / 60);
-  const avgPerDay = row.days ? (row.totalPlays / row.days).toFixed(1) : 0;
+    const totalPlays = parseInt(row.totalplays);
+    const days = parseInt(row.days);
+    const totalMinutes = Math.round((totalPlays * AVG_TRACK_SECONDS) / 60);
+    const avgPerDay = days ? (totalPlays / days).toFixed(1) : 0;
 
-  res.json({
-    totalPlays: row.totalPlays,
-    totalMinutes,
-    avgPerDay
-  });
+    res.json({
+      totalPlays,
+      totalMinutes,
+      avgPerDay
+    });
+  } catch (err) {
+    console.error("[ERROR Summary]", err);
+    res.status(500).json({ error: "Internal error" });
+  }
 });
 
 app.get("/api/top-albums", async (req, res) => {
-  const filter = getActiveFilter(req.query);
-  const filterClause = filter.where ? `AND ${filter.where}` : '';
-
-  const albums = db.prepare(`
-    SELECT artist, album, album_image, COUNT(*) plays
-    FROM scrobbles
-    WHERE album IS NOT NULL
-    ${filterClause}
-    GROUP BY artist, album
-    ORDER BY plays DESC
-    LIMIT 12
-  `).all(...(filter.params || []));
-
-  for (const a of albums) {
-    if (!a.album_image) {
-      a.album_image = await ensureAlbumCover(a.artist, a.album);
+  try {
+    const filter = getActiveFilter(req.query);
+    
+    let whereClause = "album IS NOT NULL";
+    let params = [];
+    let paramIndex = 1;
+    
+    if (filter.where) {
+      const renumberedWhere = filter.where.replace(/\$(\d+)/g, () => `$${paramIndex++}`);
+      whereClause += ` AND ${renumberedWhere}`;
+      params = filter.params;
     }
-  }
 
-  res.json(albums);
+    const albums = await db.queryAll(`
+      SELECT artist, album, album_image, COUNT(*) as plays
+      FROM scrobbles
+      WHERE ${whereClause}
+      GROUP BY artist, album, album_image
+      ORDER BY plays DESC
+      LIMIT 12
+    `, params);
+
+    for (const a of albums) {
+      if (!a.album_image) {
+        a.album_image = await ensureAlbumCover(a.artist, a.album);
+      }
+    }
+
+    res.json(albums);
+  } catch (err) {
+    console.error("[ERROR Top Albums]", err);
+    res.status(500).json({ error: "Internal error" });
+  }
 });
 
-app.post("/api/album-cover", upload.single("cover"), (req, res) => {
-  const { artist, album } = req.body;
+app.post("/api/album-cover", upload.single("cover"), async (req, res) => {
+  try {
+    const { artist, album } = req.body;
 
-  if (!artist || !album || !req.file) {
-    return res.status(400).json({ error: "Invalid payload" });
+    if (!artist || !album || !req.file) {
+      return res.status(400).json({ error: "Invalid payload" });
+    }
+
+    const hash = crypto
+      .createHash("sha1")
+      .update(`${artist}::${album}`)
+      .digest("hex");
+
+    const ext = path.extname(req.file.originalname) || ".jpg";
+    const fileName = `${hash}${ext}`;
+
+    const coversDir = path.join(__dirname, "../public/covers/albums");
+    fs.mkdirSync(coversDir, { recursive: true });
+
+    const filePath = path.join(coversDir, fileName);
+    fs.writeFileSync(filePath, req.file.buffer);
+
+    const publicPath = `/covers/albums/${fileName}`;
+
+    await db.execute(`
+      UPDATE scrobbles
+      SET album_image = $1
+      WHERE artist = $2 AND album = $3
+    `, [publicPath, artist, album]);
+
+    res.json({ image: publicPath });
+  } catch (err) {
+    console.error("[ERROR Album Cover]", err);
+    res.status(500).json({ error: "Internal error" });
   }
-
-  const hash = crypto
-    .createHash("sha1")
-    .update(`${artist}::${album}`)
-    .digest("hex");
-
-  const ext = path.extname(req.file.originalname) || ".jpg";
-  const fileName = `${hash}${ext}`;
-
-  const coversDir = path.join(__dirname, "../public/covers/albums");
-  fs.mkdirSync(coversDir, { recursive: true });
-
-  const filePath = path.join(coversDir, fileName);
-  fs.writeFileSync(filePath, req.file.buffer);
-
-  const publicPath = `/covers/albums/${fileName}`;
-
-  db.prepare(`
-    UPDATE scrobbles
-    SET album_image = ?
-    WHERE artist = ? AND album = ?
-  `).run(publicPath, artist, album);
-
-  //console.log(`Manual cover added: ${artist} - ${album}`);
-
-  res.json({ image: publicPath });
 });
 
 app.get("/api/recent-scrobbles", async (req, res) => {
@@ -269,19 +310,19 @@ app.get('/api/user-stats', async (req, res) => {
     try {
         const lastFmData = await getLastFmUserInfo();
 
-        const totalScrobbles = db.prepare('SELECT COUNT(*) as count FROM scrobbles').get().count;
-        const uniqueArtists = db.prepare('SELECT COUNT(DISTINCT artist) as count FROM scrobbles').get().count;
-        const uniqueAlbums = db.prepare('SELECT COUNT(DISTINCT album) as count FROM scrobbles').get().count;
-        const uniqueTracks = db.prepare('SELECT COUNT(DISTINCT track) as count FROM scrobbles').get().count;
-        const firstScrobble = db.prepare('SELECT MIN(played_at) as first_date FROM scrobbles').get().first_date;
+        const totalScrobbles = (await db.queryOne('SELECT COUNT(*) as count FROM scrobbles')).count;
+        const uniqueArtists = (await db.queryOne('SELECT COUNT(DISTINCT artist) as count FROM scrobbles')).count;
+        const uniqueAlbums = (await db.queryOne('SELECT COUNT(DISTINCT album) as count FROM scrobbles')).count;
+        const uniqueTracks = (await db.queryOne('SELECT COUNT(DISTINCT track) as count FROM scrobbles')).count;
+        const firstScrobble = (await db.queryOne('SELECT MIN(played_at) as first_date FROM scrobbles')).first_date;
 
         res.json({
             username: lastFmData.name,
             avatar: lastFmData.avatar,
-            totalScrobbles,
-            uniqueArtists,
-            uniqueAlbums,
-            uniqueTracks,
+            totalScrobbles: parseInt(totalScrobbles),
+            uniqueArtists: parseInt(uniqueArtists),
+            uniqueAlbums: parseInt(uniqueAlbums),
+            uniqueTracks: parseInt(uniqueTracks),
             joinedDate: firstScrobble
         });
 
@@ -319,13 +360,35 @@ app.get('/api/generate-share', async (req, res) => {
 
         const data = {};
         if (selectedTypes.includes('albums')) {
-            data.albums = db.prepare(`SELECT album, artist, album_image, COUNT(*) as play_count FROM scrobbles WHERE played_at > ? AND album_image IS NOT NULL AND album_image != '' GROUP BY album, artist ORDER BY play_count DESC LIMIT ?`).all(start, limits.albums);
+            data.albums = await db.queryAll(`
+              SELECT album, artist, album_image, COUNT(*) as play_count 
+              FROM scrobbles 
+              WHERE played_at > $1 AND album_image IS NOT NULL AND album_image != '' 
+              GROUP BY album, artist, album_image 
+              ORDER BY play_count DESC 
+              LIMIT $2
+            `, [start, limits.albums]);
         }
         if (selectedTypes.includes('artists')) {
-            data.artists = db.prepare(`SELECT s.artist, a.artist_image, COUNT(*) as play_count FROM scrobbles s LEFT JOIN artists a ON s.artist = a.artist WHERE s.played_at > ? GROUP BY s.artist ORDER BY play_count DESC LIMIT ?`).all(start, limits.artists);
+            data.artists = await db.queryAll(`
+              SELECT s.artist, a.artist_image, COUNT(*) as play_count 
+              FROM scrobbles s 
+              LEFT JOIN artists a ON s.artist = a.artist 
+              WHERE s.played_at > $1 
+              GROUP BY s.artist, a.artist_image 
+              ORDER BY play_count DESC 
+              LIMIT $2
+            `, [start, limits.artists]);
         }
         if (selectedTypes.includes('tracks')) {
-            data.tracks = db.prepare(`SELECT track, artist, album_image, COUNT(*) as play_count FROM scrobbles WHERE played_at > ? GROUP BY track, artist ORDER BY play_count DESC LIMIT ?`).all(start, limits.tracks);
+            data.tracks = await db.queryAll(`
+              SELECT track, artist, album_image, COUNT(*) as play_count 
+              FROM scrobbles 
+              WHERE played_at > $1 
+              GROUP BY track, artist, album_image 
+              ORDER BY play_count DESC 
+              LIMIT $2
+            `, [start, limits.tracks]);
         }
 
         if (!data.albums?.length && !data.artists?.length && !data.tracks?.length) {
@@ -637,7 +700,7 @@ app.get('/api/friends', async (req, res) => {
 app.get('/api/friends/compare/:username', async (req, res) => {
     try {
         const friendUsername = req.params.username;
-        const comparison = await compareWithFriend(db, friendUsername);
+        const comparison = await compareWithFriend(friendUsername);
         res.json(comparison);
     } catch (error) {
         console.error(error);
@@ -646,5 +709,5 @@ app.get('/api/friends/compare/:username', async (req, res) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`🚀 Dashboard running in http://localhost:${PORT}`);
+  console.log(`Dashboard running in http://localhost:${PORT}`);
 });

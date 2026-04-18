@@ -1,37 +1,65 @@
-const Database = require("better-sqlite3");
-const path = require("path");
+const { Pool } = require("pg");
 
-const db = new Database(path.join(__dirname, "../data/stats.db"));
+// PostgreSQL connection pool
+// Configure using DATABASE_URL or individual PG* environment variables
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  // If not using DATABASE_URL, pg will use these env vars:
+  // PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE
+  ssl: process.env.PGSSL === 'true' ? { rejectUnauthorized: false } : false
+});
 
-db.prepare(`
-  CREATE TABLE IF NOT EXISTS scrobbles (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    artist TEXT NOT NULL,
-    track TEXT NOT NULL,
-    track_duration INTEGER,
-    album TEXT,
-    album_image TEXT,
-    played_at INTEGER NOT NULL,
-    UNIQUE(artist, track, played_at)
-  )
-`).run();
+// Test connection on startup
+pool.query('SELECT NOW()')
+  .then(() => console.log('PostgreSQL connected'))
+  .catch(err => console.error('PostgreSQL connection error:', err.message));
 
-db.prepare(`
-  CREATE TABLE IF NOT EXISTS artists (
-    artist TEXT PRIMARY KEY,
-    artist_image TEXT,
-    updated_at INTEGER
-  )
-`).run();
-
-
-try {
-  db.prepare(`
-    ALTER TABLE scrobbles ADD COLUMN track_duration INTEGER;
-  `).run();
-  console.log("✅ coluna track_duration adicionada");
-} catch (e) {
+// Helper function to run a single query
+async function query(text, params) {
+  const result = await pool.query(text, params);
+  return result;
 }
 
+// Helper to get a single row
+async function queryOne(text, params) {
+  const result = await pool.query(text, params);
+  return result.rows[0] || null;
+}
 
-module.exports = db;
+// Helper to get all rows
+async function queryAll(text, params) {
+  const result = await pool.query(text, params);
+  return result.rows;
+}
+
+// Helper for INSERT/UPDATE/DELETE that returns affected row count
+async function execute(text, params) {
+  const result = await pool.query(text, params);
+  return result.rowCount;
+}
+
+// Transaction helper
+async function transaction(callback) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await callback(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (e) {
+    await client.query('ROLLBACK');
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+// Export pool and helper functions
+module.exports = {
+  pool,
+  query,
+  queryOne,
+  queryAll,
+  execute,
+  transaction
+};

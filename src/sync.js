@@ -12,32 +12,43 @@ const CONFIG = {
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
+async function insertScrobble(artist, track, album, playedAt) {
+  await db.query(`
+    INSERT INTO scrobbles (artist, track, album, played_at)
+    VALUES ($1, $2, $3, $4)
+    ON CONFLICT (artist, track, played_at) DO NOTHING
+  `, [artist, track, album, playedAt]);
+}
 
-const insertScrobble = db.prepare(`
-  INSERT OR IGNORE INTO scrobbles (artist, track, album, played_at)
-  VALUES (?, ?, ?, ?)
-`);
+async function getLastPlayedAt() {
+  const row = await db.queryOne(`SELECT MAX(played_at) as last FROM scrobbles`);
+  return row?.last || 0;
+}
 
-const getLastPlayedAt = db.prepare(`
-  SELECT MAX(played_at) as last FROM scrobbles
-`);
-
-const runSyncTransaction = db.transaction((tracks) => {
+async function runSyncTransaction(tracks) {
   let count = 0;
-  for (const track of tracks) {
-    if (!track.date) continue;
+  
+  await db.transaction(async (client) => {
+    for (const track of tracks) {
+      if (!track.date) continue;
 
-    const result = insertScrobble.run(
-      track.artist["#text"],
-      track.name,
-      track.album["#text"] || null,
-      Number(track.date.uts)
-    );
+      const result = await client.query(`
+        INSERT INTO scrobbles (artist, track, album, played_at)
+        VALUES ($1, $2, $3, $4)
+        ON CONFLICT (artist, track, played_at) DO NOTHING
+      `, [
+        track.artist["#text"],
+        track.name,
+        track.album["#text"] || null,
+        Number(track.date.uts)
+      ]);
 
-    if (result.changes > 0) count++;
-  }
+      if (result.rowCount > 0) count++;
+    }
+  });
+  
   return count;
-});
+}
 
 async function fetchLastfmPage(page) {
   try {
@@ -84,12 +95,11 @@ async function sync(options = {}) {
 
   console.log(
     isFullSync
-      ? "🔄 Starting FULL sync with Last.fm..."
-      : "🔄 Starting incremental sync with Last.fm..."
+      ? "Starting FULL sync with Last.fm..."
+      : "Starting incremental sync with Last.fm..."
   );
 
-  const row = getLastPlayedAt.get();
-  const lastPlayedAt = isFullSync ? 0 : (row?.last || 0);
+  const lastPlayedAt = isFullSync ? 0 : await getLastPlayedAt();
 
   // Get total pages
   const totalPages = await getTotalPages();
@@ -118,7 +128,7 @@ async function sync(options = {}) {
       newTracks.push(track);
     }
 
-    const inserted = runSyncTransaction(newTracks);
+    const inserted = await runSyncTransaction(newTracks);
     totalInserted += inserted;
 
     // Show progress every 10 pages
@@ -132,7 +142,7 @@ async function sync(options = {}) {
     await sleep(CONFIG.REQUEST_DELAY);
   }
 
-  console.log(`✨ Sync finished - Total new scrobbles: ${totalInserted}`);
+  console.log(`Sync finished - Total new scrobbles: ${totalInserted}`);
 }
 
 module.exports = { sync };

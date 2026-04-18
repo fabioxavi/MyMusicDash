@@ -20,24 +20,24 @@ const getApiImage = (imageArray) => {
     return imageArray[3]?.['#text'] || imageArray[2]?.['#text'] || imageArray[1]?.['#text'] || null;
 };
 
-async function findBestImage(db, type, name, artistName, apiImageArray) {
+async function findBestImage(type, name, artistName, apiImageArray) {
     let localImage = null;
 
     try {
         if (type === 'artist') {
-            const row = db.prepare(`
+            const row = await db.queryOne(`
                 SELECT album_image FROM scrobbles 
-                WHERE lower(artist) = lower(?) AND album_image IS NOT NULL AND album_image != ''
+                WHERE LOWER(artist) = LOWER($1) AND album_image IS NOT NULL AND album_image != ''
                 ORDER BY played_at DESC LIMIT 1
-            `).get(name);
+            `, [name]);
             localImage = row?.album_image;
         } 
         else if (type === 'album' || type === 'track') {
             const query = type === 'album' 
-                ? "SELECT album_image FROM scrobbles WHERE lower(album) = lower(?) AND lower(artist) = lower(?) LIMIT 1"
-                : "SELECT album_image FROM scrobbles WHERE lower(track) = lower(?) AND lower(artist) = lower(?) LIMIT 1";
+                ? "SELECT album_image FROM scrobbles WHERE LOWER(album) = LOWER($1) AND LOWER(artist) = LOWER($2) LIMIT 1"
+                : "SELECT album_image FROM scrobbles WHERE LOWER(track) = LOWER($1) AND LOWER(artist) = LOWER($2) LIMIT 1";
             
-            const row = db.prepare(query).get(name, artistName);
+            const row = await db.queryOne(query, [name, artistName]);
             localImage = row?.album_image;
         }
 
@@ -96,7 +96,7 @@ async function getFriendsList(limit = 50) {
     }
 }
 
-async function compareWithFriend(db, friendUsername) {
+async function compareWithFriend(friendUsername) {
     try {
         const params = { user: friendUsername, api_key: API_KEY, limit: 50, format: 'json' };
 
@@ -116,12 +116,12 @@ async function compareWithFriend(db, friendUsername) {
         const friendTotalAlbums = parseInt(albumsRes.data?.topalbums?.['@attr']?.total || 0);
 
         const commonArtists = [];
-        const stmtMyArtistPlays = db.prepare("SELECT COUNT(*) as c FROM scrobbles WHERE lower(artist) = lower(?)");
 
         for (const a of fArtists) {
-            const myPlays = stmtMyArtistPlays.get(a.name)?.c || 0;
+            const row = await db.queryOne("SELECT COUNT(*) as c FROM scrobbles WHERE LOWER(artist) = LOWER($1)", [a.name]);
+            const myPlays = parseInt(row?.c) || 0;
             if (myPlays > 0) {
-                const img = await findBestImage(db, 'artist', a.name, null, a.image);
+                const img = await findBestImage('artist', a.name, null, a.image);
                 commonArtists.push({
                     name: a.name,
                     myPlays,
@@ -133,12 +133,12 @@ async function compareWithFriend(db, friendUsername) {
         commonArtists.sort((a, b) => b.myPlays - a.myPlays);
 
         const commonAlbums = [];
-        const stmtMyAlbumPlays = db.prepare("SELECT COUNT(*) as c FROM scrobbles WHERE lower(album) = lower(?) AND lower(artist) = lower(?)");
 
         for (const alb of fAlbums) {
-            const myPlays = stmtMyAlbumPlays.get(alb.name, alb.artist.name)?.c || 0;
+            const row = await db.queryOne("SELECT COUNT(*) as c FROM scrobbles WHERE LOWER(album) = LOWER($1) AND LOWER(artist) = LOWER($2)", [alb.name, alb.artist.name]);
+            const myPlays = parseInt(row?.c) || 0;
             if (myPlays > 0) {
-                const img = await findBestImage(db, 'album', alb.name, alb.artist.name, alb.image);
+                const img = await findBestImage('album', alb.name, alb.artist.name, alb.image);
                 commonAlbums.push({
                     name: alb.name,
                     artist: alb.artist.name,
@@ -150,12 +150,12 @@ async function compareWithFriend(db, friendUsername) {
         }
 
         const commonTracks = [];
-        const stmtMyTrackPlays = db.prepare("SELECT COUNT(*) as c FROM scrobbles WHERE lower(track) = lower(?) AND lower(artist) = lower(?)");
 
         for (const trk of fTracks) {
-            const myPlays = stmtMyTrackPlays.get(trk.name, trk.artist.name)?.c || 0;
+            const row = await db.queryOne("SELECT COUNT(*) as c FROM scrobbles WHERE LOWER(track) = LOWER($1) AND LOWER(artist) = LOWER($2)", [trk.name, trk.artist.name]);
+            const myPlays = parseInt(row?.c) || 0;
             if (myPlays > 0) {
-                const img = await findBestImage(db, 'track', trk.name, trk.artist.name, trk.image);
+                const img = await findBestImage('track', trk.name, trk.artist.name, trk.image);
                 commonTracks.push({
                     name: trk.name,
                     artist: trk.artist.name,
@@ -167,9 +167,9 @@ async function compareWithFriend(db, friendUsername) {
         }
 
         const myStats = {
-            scrobbles: db.prepare("SELECT COUNT(*) as c FROM scrobbles").get()?.c || 0,
-            albumsCount: db.prepare("SELECT COUNT(DISTINCT album) as c FROM scrobbles WHERE album != ''").get()?.c || 0,
-            artistsCount: db.prepare("SELECT COUNT(DISTINCT artist) as c FROM scrobbles").get()?.c || 0
+            scrobbles: parseInt((await db.queryOne("SELECT COUNT(*) as c FROM scrobbles"))?.c) || 0,
+            albumsCount: parseInt((await db.queryOne("SELECT COUNT(DISTINCT album) as c FROM scrobbles WHERE album != ''"))?.c) || 0,
+            artistsCount: parseInt((await db.queryOne("SELECT COUNT(DISTINCT artist) as c FROM scrobbles"))?.c) || 0
         };
 
         const compatibilityScore = calculateCompatibilityScore(
